@@ -1,0 +1,6 @@
+{
+  "name": "SakuArcade — Portal Game Kasual",
+  "description": "Portal hiburan web berisi kumpulan mini-game kasual interaktif (Snake Klasik, Memory Card Match, Tepuk Tikus Arcade, dan Tic-Tac-Toe AI) dengan penyimpanan skor tertinggi dan autentikasi pengguna.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
