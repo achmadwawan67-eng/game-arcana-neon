@@ -15,9 +15,16 @@ import {
   syncUserProfileToFirestore,
   testFirestoreConnection,
 } from '../lib/firebase';
+import {
+  fetchUserScoresFromSupabase,
+  isSupabaseConfigured,
+  saveGameScoreToSupabase,
+  supabase,
+  syncSupabaseProfile,
+} from '../lib/supabase';
 import type { GameId, HighScoresMap, PortalUser } from '../types/portal';
 
-// --- Bagian Autentikasi & Penyimpanan Skor Tertinggi ---
+// --- Bagian Autentikasi & Penyimpanan Skor Tertinggi (Supabase & Firebase/Lokal) ---
 
 const LOCAL_USERS_KEY = 'sakuarcade_local_users';
 const LOCAL_SESSION_KEY = 'sakuarcade_active_local_user';
@@ -90,6 +97,20 @@ function saveLocalAccounts(accounts: StoredLocalAccount[]): void {
   }
 }
 
+function mergeGuestScores(uid: string): HighScoresMap {
+  const localForUser = loadLocalScores(uid);
+  const guestScores = loadLocalScores('guest');
+  return {
+    snake: guestScores.snake.highScore > localForUser.snake.highScore ? guestScores.snake : localForUser.snake,
+    memory: guestScores.memory.highScore > localForUser.memory.highScore ? guestScores.memory : localForUser.memory,
+    whack: guestScores.whack.highScore > localForUser.whack.highScore ? guestScores.whack : localForUser.whack,
+    tictactoe:
+      guestScores.tictactoe.highScore > localForUser.tictactoe.highScore
+        ? guestScores.tictactoe
+        : localForUser.tictactoe,
+  };
+}
+
 interface AuthContextValue {
   user: PortalUser | null;
   authReady: boolean;
@@ -111,13 +132,95 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [highScores, setHighScores] = useState<HighScoresMap>(() => loadLocalScores('guest'));
 
-  // Tes koneksi Firestore sekali saat aplikasi dimuat
+  // Tes koneksi Firestore hanya jika mode fallback Firebase aktif
   useEffect(() => {
-    testFirestoreConnection();
+    if (!isSupabaseConfigured) {
+      testFirestoreConnection();
+    }
   }, []);
 
-  // Pantau status autentikasi Firebase & fallback sesi lokal
+  // Pantau autentikasi Supabase (jika dikonfigurasi) atau Firebase + Lokal
   useEffect(() => {
+    if (isSupabaseConfigured && supabase) {
+      const client = supabase;
+
+      const handleSupabaseSession = async (
+        sbUser: {
+          id: string;
+          email?: string;
+          user_metadata?: Record<string, unknown>;
+          app_metadata?: Record<string, unknown>;
+        } | null
+      ) => {
+        if (!sbUser) {
+          setUser(null);
+          setHighScores(loadLocalScores('guest'));
+          setAuthReady(true);
+          return;
+        }
+
+        const metaName =
+          (typeof sbUser.user_metadata?.full_name === 'string' && sbUser.user_metadata.full_name) ||
+          (typeof sbUser.user_metadata?.name === 'string' && sbUser.user_metadata.name) ||
+          sbUser.email?.split('@')[0] ||
+          'Pemain Arcade';
+        const avatarUrl =
+          typeof sbUser.user_metadata?.avatar_url === 'string' ? sbUser.user_metadata.avatar_url : undefined;
+        const provider = sbUser.app_metadata?.provider === 'google' ? 'google' : 'password';
+
+        const portalUser: PortalUser = {
+          uid: sbUser.id,
+          displayName: metaName,
+          email: sbUser.email || '',
+          photoURL: avatarUrl,
+          authProvider: provider,
+          isCloudSynced: true,
+        };
+        setUser(portalUser);
+
+        const merged = mergeGuestScores(portalUser.uid);
+        try {
+          await syncSupabaseProfile(portalUser);
+          const cloudScores = await fetchUserScoresFromSupabase(portalUser.uid);
+          for (const gId of ['snake', 'memory', 'whack', 'tictactoe'] as GameId[]) {
+            const cloud = cloudScores[gId];
+            if (cloud && cloud.highScore >= merged[gId].highScore) {
+              merged[gId] = cloud;
+            } else if (merged[gId].highScore > 0) {
+              await saveGameScoreToSupabase(
+                portalUser.uid,
+                portalUser.displayName,
+                portalUser.photoURL,
+                gId,
+                merged[gId].highScore,
+                Math.max(1, merged[gId].gamesPlayed)
+              );
+            }
+          }
+        } catch {
+          // Gunakan skor lokal jika tabel Supabase belum dibuat
+        }
+
+        saveLocalScores(portalUser.uid, merged);
+        setHighScores(merged);
+        setAuthReady(true);
+      };
+
+      void client.auth.getSession().then(({ data }) => {
+        void handleSupabaseSession(data.session?.user ?? null);
+      });
+
+      const {
+        data: { subscription },
+      } = client.auth.onAuthStateChange((_event, session) => {
+        void handleSupabaseSession(session?.user ?? null);
+      });
+
+      return () => {
+        subscription.unsubscribe();
+      };
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
         const providerId = firebaseUser.providerData[0]?.providerId;
@@ -131,28 +234,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         };
         setUser(portalUser);
 
-        const localForUser = loadLocalScores(portalUser.uid);
-        const guestScores = loadLocalScores('guest');
-
-        // Gabungkan skor lokal agar progres tidak hilang saat login
-        const merged: HighScoresMap = {
-          snake:
-            guestScores.snake.highScore > localForUser.snake.highScore
-              ? guestScores.snake
-              : localForUser.snake,
-          memory:
-            guestScores.memory.highScore > localForUser.memory.highScore
-              ? guestScores.memory
-              : localForUser.memory,
-          whack:
-            guestScores.whack.highScore > localForUser.whack.highScore
-              ? guestScores.whack
-              : localForUser.whack,
-          tictactoe:
-            guestScores.tictactoe.highScore > localForUser.tictactoe.highScore
-              ? guestScores.tictactoe
-              : localForUser.tictactoe,
-        };
+        const merged = mergeGuestScores(portalUser.uid);
 
         if (firebaseUser.emailVerified) {
           try {
@@ -184,7 +266,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Periksa sesi akun lokal jika tidak ada sesi Firebase aktif
       try {
         const savedLocal = localStorage.getItem(LOCAL_SESSION_KEY);
         if (savedLocal) {
@@ -208,6 +289,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithGoogle = useCallback(async () => {
     setAuthNotice(null);
+
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      });
+      if (error) {
+        throw new Error('Gagal memulai login Google Supabase. Pastikan provider Google aktif di dashboard Supabase.');
+      }
+      return;
+    }
+
     try {
       await signInWithPopup(auth, googleProvider);
       localStorage.removeItem(LOCAL_SESSION_KEY);
@@ -227,6 +322,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthNotice(null);
     const cleanName = fullName.trim().slice(0, 80);
     const cleanEmail = email.trim().toLowerCase();
+
+    if (isSupabaseConfigured && supabase) {
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: {
+          data: { full_name: cleanName },
+        },
+      });
+      if (error) {
+        throw new Error(error.message || 'Gagal mendaftar di Supabase.');
+      }
+      if (data.user && !data.session) {
+        setAuthNotice(
+          'Pendaftaran berhasil! Silakan periksa inbox email Anda untuk konfirmasi akun Supabase sebelum masuk.'
+        );
+      }
+      return;
+    }
 
     try {
       const credential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
@@ -251,7 +365,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Format alamat email tidak valid.');
       }
       if (code === 'auth/operation-not-allowed') {
-        // Fallback sesi browser lokal agar pendaftaran tetap langsung berfungsi
         const accounts = getLocalAccounts();
         if (accounts.some((acc) => acc.email === cleanEmail)) {
           throw new Error('Email ini sudah terdaftar di sesi browser. Silakan masuk.');
@@ -276,7 +389,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(localPortalUser);
         setHighScores(loadLocalScores(localPortalUser.uid));
         setAuthNotice(
-          'Akun dibuat pada sesi browser lokal. Untuk sinkronisasi cloud Email/Password, aktifkan provider Email/Password di Firebase Console atau gunakan Google Sign-In.'
+          'Akun dibuat pada sesi browser lokal. Tambahkan VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY di Secrets untuk menyambungkan ke proyek Supabase Anda.'
         );
         return;
       }
@@ -287,6 +400,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithEmail = useCallback(async (email: string, password: string) => {
     setAuthNotice(null);
     const cleanEmail = email.trim().toLowerCase();
+
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+      if (error) {
+        throw new Error('Email atau password salah, atau email belum dikonfirmasi di Supabase.');
+      }
+      return;
+    }
 
     try {
       await signInWithEmailAndPassword(auth, cleanEmail, password);
@@ -314,7 +438,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Periksa apakah pengguna sebelumnya mendaftar lewat sesi lokal
       const localFound = getLocalAccounts().find(
         (acc) => acc.email === cleanEmail && acc.passwordHash === simpleHash(password)
       );
@@ -342,7 +465,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     setAuthNotice(null);
     localStorage.removeItem(LOCAL_SESSION_KEY);
-    if (auth.currentUser) {
+    if (isSupabaseConfigured && supabase) {
+      await supabase.auth.signOut();
+    } else if (auth.currentUser) {
       await signOut(auth);
     }
     setUser(null);
@@ -377,14 +502,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (user?.isCloudSynced) {
         try {
-          await saveGameScoreToFirestore(
-            user.uid,
-            user.displayName,
-            user.photoURL,
-            gameId,
-            bestScore,
-            nextGamesPlayed
-          );
+          if (isSupabaseConfigured && supabase) {
+            await saveGameScoreToSupabase(
+              user.uid,
+              user.displayName,
+              user.photoURL,
+              gameId,
+              bestScore,
+              nextGamesPlayed
+            );
+          } else {
+            await saveGameScoreToFirestore(
+              user.uid,
+              user.displayName,
+              user.photoURL,
+              gameId,
+              bestScore,
+              nextGamesPlayed
+            );
+          }
         } catch {
           // Skor tetap tersimpan aman secara lokal
         }

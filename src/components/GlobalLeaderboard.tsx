@@ -3,6 +3,7 @@ import { Globe, Trophy } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { GAMES_CATALOG } from '../data/gamesCatalog';
 import { subscribeGlobalLeaderboard } from '../lib/firebase';
+import { isSupabaseConfigured, subscribeSupabaseLeaderboard } from '../lib/supabase';
 import { soundEngine } from '../lib/sound';
 import type { GameId, GlobalLeaderboardEntry } from '../types/portal';
 
@@ -18,16 +19,29 @@ export function GlobalLeaderboard({ onOpenAuth }: GlobalLeaderboardProps) {
   const [entries, setEntries] = useState<GlobalLeaderboardEntry[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const isFirebaseAuthenticated = Boolean(user && user.isCloudSynced);
+  const canShowLeaderboard = isSupabaseConfigured ? authReady : Boolean(authReady && user?.isCloudSynced);
 
   useEffect(() => {
-    if (!authReady || !isFirebaseAuthenticated) {
+    if (!canShowLeaderboard) {
       setEntries([]);
       setLoading(false);
       return;
     }
 
     setLoading(true);
+    if (isSupabaseConfigured) {
+      const unsubscribe = subscribeSupabaseLeaderboard(
+        (data) => {
+          setEntries(data);
+          setLoading(false);
+        },
+        () => {
+          setLoading(false);
+        }
+      );
+      return () => unsubscribe();
+    }
+
     const unsubscribe = subscribeGlobalLeaderboard(
       (data) => {
         setEntries(data);
@@ -39,7 +53,7 @@ export function GlobalLeaderboard({ onOpenAuth }: GlobalLeaderboardProps) {
     );
 
     return () => unsubscribe();
-  }, [authReady, isFirebaseAuthenticated]);
+  }, [canShowLeaderboard]);
 
   const activeGame = GAMES_CATALOG.find((g) => g.id === activeGameId)!;
 
@@ -56,7 +70,9 @@ export function GlobalLeaderboard({ onOpenAuth }: GlobalLeaderboardProps) {
         <div>
           <div className="flex items-center gap-2 text-emerald-400 text-xs font-semibold">
             <Globe className="w-4 h-4 shrink-0" />
-            <span>Peringkat Online Real-Time</span>
+            <span>
+              {isSupabaseConfigured ? 'Peringkat Online Real-Time · Supabase' : 'Peringkat Online Real-Time'}
+            </span>
           </div>
           <h3 className="font-display text-xl sm:text-2xl font-bold text-white mt-1">
             Papan Peringkat Pemain Asli
@@ -94,13 +110,13 @@ export function GlobalLeaderboard({ onOpenAuth }: GlobalLeaderboardProps) {
         </div>
       </div>
 
-      {!isFirebaseAuthenticated ? (
+      {!canShowLeaderboard ? (
         <div className="rounded-xl bg-[#0B0F17] border border-white/8 p-6 sm:p-8 text-center space-y-3">
           <p className="text-sm font-semibold text-white">
             Masuk dengan Google untuk Melihat & Masuk Papan Peringkat Online
           </p>
           <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-            Demi keamanan akun, papan peringkat pemain online hanya ditampilkan setelah Anda masuk menggunakan akun Google terverifikasi.
+            Demi keamanan akun, papan peringkat pemain online ditampilkan setelah Anda masuk menggunakan akun Google terverifikasi (atau setelah variabel Supabase dikonfigurasi di Secrets).
           </p>
           <button
             type="button"
@@ -121,7 +137,9 @@ export function GlobalLeaderboard({ onOpenAuth }: GlobalLeaderboardProps) {
         <div className="rounded-xl bg-[#0B0F17] border border-white/8 p-6 text-center space-y-1.5">
           <p className="text-sm font-semibold text-white">Belum ada skor tercatat untuk {activeGame.title}</p>
           <p className="text-xs text-slate-400">
-            Jadilah pemain pertama yang mencetak rekor online di game ini!
+            {user
+              ? 'Jadilah pemain pertama yang mencetak rekor online di game ini!'
+              : 'Login untuk mulai mencatat skor Anda ke papan peringkat online.'}
           </p>
         </div>
       ) : (
